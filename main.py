@@ -1,69 +1,83 @@
 #!/usr/bin/env python3
-"""news-image-20261206 entry: copy the bundled front-page image to the
-grader output directory after validating it is a well-formed PNG within
-the competition limits (at most 1024x1024 pixels, at most 1 MiB)."""
+"""Entrypoint for the news-image-20261206 make.fun entry.
 
+The entry image ships in this repository as entry.png. This script checks
+that the file really is a PNG inside the competition limits (no larger
+than 1024x1024 pixels and 1 MiB) and then copies it, byte for byte, into
+the grader output directory named by MAKEFUN_OUTPUT_DIR (falling back to
+/output when the variable is unset).
+"""
+
+import hashlib
 import os
 import struct
 import sys
 import zlib
 from pathlib import Path
 
-MAX_BYTES = 1024 * 1024  # competition cap: 1 MiB
-MAX_DIM = 1024
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+LIMIT_BYTES = 1024 * 1024
+LIMIT_PIXELS = 1024
 
 
-def fail(message: str) -> None:
-    print(f"entry validation failed: {message}", file=sys.stderr)
+def stop(reason):
+    sys.stderr.write("entry.png rejected: " + reason + "\n")
     raise SystemExit(1)
 
 
-def validate_png(data: bytes) -> tuple[int, int]:
-    if len(data) > MAX_BYTES:
-        fail(f"image is {len(data)} bytes, over the 1 MiB limit")
-    if not data.startswith(PNG_SIGNATURE):
-        fail("missing PNG signature")
-    pos = len(PNG_SIGNATURE)
+def inspect_png(blob):
+    """Return (width, height) after walking every chunk and its CRC."""
+    if len(blob) > LIMIT_BYTES:
+        stop("file is %d bytes, limit is %d" % (len(blob), LIMIT_BYTES))
+    if blob[:8] != PNG_MAGIC:
+        stop("first eight bytes are not the PNG signature")
     width = height = None
-    seen_iend = False
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        kind = data[pos + 4:pos + 8]
-        chunk_end = pos + 8 + length + 4
-        if chunk_end > len(data):
-            fail(f"chunk {kind!r} overruns the file")
-        body = data[pos + 8:pos + 8 + length]
-        crc_stored = struct.unpack(">I", data[pos + 8 + length:chunk_end])[0]
-        if zlib.crc32(kind + body) & 0xFFFFFFFF != crc_stored:
-            fail(f"chunk {kind!r} has a bad CRC")
+    finished = False
+    chunks_seen = 0
+    offset = 8
+    while offset + 12 <= len(blob):
+        size = struct.unpack(">I", blob[offset:offset + 4])[0]
+        kind = blob[offset + 4:offset + 8]
+        end = offset + 12 + size
+        if end > len(blob):
+            stop("chunk %s runs past end of file" % kind.decode("latin1"))
+        payload = blob[offset + 8:offset + 8 + size]
+        stored_crc = struct.unpack(">I", blob[offset + 8 + size:end])[0]
+        if zlib.crc32(kind + payload) & 0xFFFFFFFF != stored_crc:
+            stop("chunk %s fails its CRC" % kind.decode("latin1"))
+        chunks_seen += 1
         if kind == b"IHDR":
-            width, height = struct.unpack(">II", body[:8])
+            width, height = struct.unpack(">II", payload[:8])
+            bit_depth, colour_type = payload[8], payload[9]
+            if bit_depth not in (1, 2, 4, 8, 16) or colour_type not in (0, 2, 3, 4, 6):
+                stop("implausible IHDR depth/colour %d/%d" % (bit_depth, colour_type))
         if kind == b"IEND":
-            seen_iend = True
+            finished = True
             break
-        pos = chunk_end
-    if width is None or height is None:
-        fail("no IHDR chunk found")
-    if not seen_iend:
-        fail("no IEND chunk found")
-    if width > MAX_DIM or height > MAX_DIM:
-        fail(f"image is {width}x{height}, over the 1024x1024 limit")
-    return width, height
+        offset = end
+    if width is None:
+        stop("no IHDR chunk")
+    if not finished:
+        stop("no IEND chunk")
+    if width > LIMIT_PIXELS or height > LIMIT_PIXELS:
+        stop("image is %dx%d, limit is %dx%d" % (width, height, LIMIT_PIXELS, LIMIT_PIXELS))
+    return width, height, chunks_seen
 
 
-def main() -> None:
-    here = Path(__file__).resolve().parent
-    source = here / "entry.png"
-    if not source.is_file():
-        fail("entry.png is missing from the repository")
-    data = source.read_bytes()
-    width, height = validate_png(data)
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+def main():
+    repo_dir = Path(__file__).resolve().parent
+    image_path = repo_dir / "entry.png"
+    if not image_path.exists():
+        stop("entry.png not found next to main.py")
+    blob = image_path.read_bytes()
+    width, height, chunks_seen = inspect_png(blob)
+    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    target.write_bytes(data)
-    print(f"wrote {target} ({width}x{height}, {len(data)} bytes, sha256={__import__('hashlib').sha256(data).hexdigest()[:12]})")
+    destination = out_dir / "entry.png"
+    destination.write_bytes(blob)
+    digest = hashlib.sha256(blob).hexdigest()[:16]
+    print("entry.png ok: %dx%d, %d bytes, %d chunks, sha256[:16]=%s -> %s"
+          % (width, height, len(blob), chunks_seen, digest, destination))
 
 
 if __name__ == "__main__":
