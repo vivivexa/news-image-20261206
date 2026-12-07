@@ -1,84 +1,112 @@
 #!/usr/bin/env python3
-"""Entrypoint for the news-image-20261206 make.fun entry.
+"""news-image-20261206 v2 entry runner.
 
-The entry image ships in this repository as entry.png. This script checks
-that the file really is a PNG inside the competition limits (no larger
-than 1024x1024 pixels and 1 MiB) and then copies it, byte for byte, into
-the grader output directory named by MAKEFUN_OUTPUT_DIR (falling back to
-/output when the variable is unset).
+Validates the bundled entry.png (PNG signature, chunk walk with CRC,
+IHDR must be 1024x1024, size <= 1 MiB, terminating IEND) and copies it
+byte-identically to the output directory. Deterministic, no network.
 """
-
-import hashlib
 import os
 import struct
 import sys
 import zlib
-from pathlib import Path
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-LIMIT_BYTES = 1024 * 1024
-LIMIT_PIXELS = 1024
-
-
-def stop(reason):
-    sys.stderr.write("entry.png rejected: " + reason + "\n")
-    raise SystemExit(1)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_BYTES = 1024 * 1024
+EXPECTED_W = 1024
+EXPECTED_H = 1024
 
 
-def inspect_png(blob):
-    """Return (width, height) after walking every chunk and its CRC."""
-    if len(blob) > LIMIT_BYTES:
-        stop("file is %d bytes, limit is %d" % (len(blob), LIMIT_BYTES))
-    if blob[:8] != PNG_MAGIC:
-        stop("first eight bytes are not the PNG signature")
-    width = height = None
-    finished = False
-    chunks_seen = 0
-    offset = 8
-    while offset + 12 <= len(blob):
-        size = struct.unpack(">I", blob[offset:offset + 4])[0]
-        kind = blob[offset + 4:offset + 8]
-        end = offset + 12 + size
-        if end > len(blob):
-            stop("chunk %s runs past end of file" % kind.decode("latin1"))
-        payload = blob[offset + 8:offset + 8 + size]
-        stored_crc = struct.unpack(">I", blob[offset + 8 + size:end])[0]
-        if zlib.crc32(kind + payload) & 0xFFFFFFFF != stored_crc:
-            stop("chunk %s fails its CRC" % kind.decode("latin1"))
-        chunks_seen += 1
-        if kind == b"IHDR":
+def fail(message):
+    print("ERROR: " + message, file=sys.stderr)
+    return 1
+
+
+def validate_png(data):
+    """Return an error string, or None when the PNG is acceptable."""
+    if len(data) == 0:
+        return "entry.png is empty"
+    if len(data) > MAX_BYTES:
+        return "entry.png exceeds 1 MiB (%d bytes)" % len(data)
+    if data[:8] != PNG_SIGNATURE:
+        return "entry.png does not start with the PNG signature"
+    pos = 8
+    saw_ihdr = False
+    saw_iend = False
+    first = True
+    while pos < len(data):
+        if pos + 8 > len(data):
+            return "truncated chunk header at offset %d" % pos
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 8 + length
+        if end + 4 > len(data):
+            return "truncated chunk %r at offset %d" % (ctype, pos)
+        payload = data[pos + 8:end]
+        (stored_crc,) = struct.unpack(">I", data[end:end + 4])
+        actual_crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        if actual_crc != stored_crc:
+            return "CRC mismatch in chunk %r" % ctype
+        if first and ctype != b"IHDR":
+            return "first chunk is not IHDR"
+        if ctype == b"IHDR":
+            if length != 13:
+                return "IHDR length is not 13"
             width, height = struct.unpack(">II", payload[:8])
-            bit_depth, colour_type = payload[8], payload[9]
-            if bit_depth not in (1, 2, 4, 8, 16) or colour_type not in (0, 2, 3, 4, 6):
-                stop("implausible IHDR depth/colour %d/%d" % (bit_depth, colour_type))
-        if kind == b"IEND":
-            finished = True
+            if width != EXPECTED_W or height != EXPECTED_H:
+                return "IHDR is %dx%d, expected %dx%d" % (
+                    width, height, EXPECTED_W, EXPECTED_H)
+            saw_ihdr = True
+        if ctype == b"IEND":
+            saw_iend = True
+            pos = end + 4
             break
-        offset = end
-    if width is None:
-        stop("no IHDR chunk")
-    if not finished:
-        stop("no IEND chunk")
-    if width > LIMIT_PIXELS or height > LIMIT_PIXELS:
-        stop("image is %dx%d, limit is %dx%d" % (width, height, LIMIT_PIXELS, LIMIT_PIXELS))
-    return width, height, chunks_seen
+        first = False
+        pos = end + 4
+    if not saw_ihdr:
+        return "missing IHDR chunk"
+    if not saw_iend:
+        return "missing IEND chunk"
+    if pos != len(data):
+        return "trailing bytes after IEND (%d)" % (len(data) - pos)
+    return None
+
+
+def find_source():
+    """Locate entry.png next to this script (fallback: cwd)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidate = os.path.join(here, "entry.png")
+    if os.path.isfile(candidate):
+        return candidate
+    if os.path.isfile("entry.png"):
+        return "entry.png"
+    return candidate
+
+
+def output_path():
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    return os.path.join(out_dir, "entry.png")
 
 
 def main():
-    repo_dir = Path(__file__).resolve().parent
-    image_path = repo_dir / "entry.png"
-    if not image_path.exists():
-        stop("entry.png not found next to main.py")
-    blob = image_path.read_bytes()
-    width, height, chunks_seen = inspect_png(blob)
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    destination = out_dir / "entry.png"
-    destination.write_bytes(blob)
-    digest = hashlib.sha256(blob).hexdigest()[:16]
-    print("entry.png ok: %dx%d, %d bytes, %d chunks, sha256[:16]=%s -> %s"
-          % (width, height, len(blob), chunks_seen, digest, destination))
+    src = find_source()
+    try:
+        with open(src, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return fail("cannot read %s: %s" % (src, exc))
+    problem = validate_png(data)
+    if problem is not None:
+        return fail(problem)
+    dst = output_path()
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as fh:
+            fh.write(data)
+    except OSError as exc:
+        return fail("cannot write %s: %s" % (dst, exc))
+    print("OK: wrote %d bytes to %s" % (len(data), dst))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
